@@ -1,0 +1,93 @@
+name: Android Emulator Test (Native)
+
+# Virtual Android test: builds the native APK, boots an API 33 x86_64
+# emulator, installs, launches, runs the guest flow (or login when the
+# GV_TEST_EMAIL / GV_TEST_PASSWORD secrets are set — never embedded),
+# and uploads screenshots + logcat + UI dumps as artifacts.
+# GameActivity is exported=false, so gameplay is reached in-app only;
+# this workflow verifies launch/home/deep-link and crash-freedom.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_mode:
+        description: "guest (no credentials) or login (secrets)"
+        type: choice
+        options: [guest, login]
+        default: guest
+      game_id:
+        description: "Optional game id for gameverse://game/<id> deep link"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  emulator-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install platform, NDK (pinned) and CMake
+        run: |
+          sdkmanager --install \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;26.1.10909125" \
+            "cmake;3.22.1"
+
+      - name: Build native debug APK
+        working-directory: apps/android-kotlin
+        run: gradle :app:assembleDebug --stacktrace
+
+      - name: Stage APK
+        run: |
+          APK=$(find apps/android-kotlin/app/build/outputs/apk/debug -name '*.apk' | head -1)
+          echo "APK: $APK"
+          unzip -l "$APK" | grep 'lib/x86_64/libgv_runtime.so'
+          cp "$APK" GameVerse-native-debug.apk
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run emulator test (API 33, x86_64)
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          GV_TEST_MODE: ${{ inputs.test_mode }}
+          GV_TEST_GAME_ID: ${{ inputs.game_id }}
+          GV_TEST_EMAIL: ${{ secrets.GV_TEST_EMAIL }}
+          GV_TEST_PASSWORD: ${{ secrets.GV_TEST_PASSWORD }}
+        with:
+          api-level: 33
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: bash scripts/emulator-test.sh GameVerse-native-debug.apk
+
+      - name: Upload screenshots + logcat
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-test-artifacts
+          path: emulator-artifacts/
+          if-no-files-found: warn
