@@ -1,9 +1,9 @@
 name: Android Emulator Test (Native)
 
-# Virtual Android test: builds the native APK, boots an API 33 x86_64
-# emulator, installs, launches, runs the guest flow (or login when the
-# GV_TEST_EMAIL / GV_TEST_PASSWORD secrets are set — never embedded),
-# and uploads screenshots + logcat + UI dumps as artifacts.
+# Virtual Android test: checks out GameVerse-Android, builds the native APK,
+# boots an API 33 x86_64 emulator, installs, launches, runs the guest flow
+# (or login when the GV_TEST_EMAIL / GV_TEST_PASSWORD secrets are set —
+# never embedded), and uploads screenshots + logcat + UI dumps as artifacts.
 # GameActivity is exported=false, so gameplay is reached in-app only;
 # this workflow verifies launch/home/deep-link and crash-freedom.
 
@@ -30,6 +30,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Checkout GameVerse-Android source
+        uses: actions/checkout@v4
+        with:
+          repository: mehedi42x/GameVerse-Android
+          ref: main
+          path: GameVerse-Android
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -51,12 +58,12 @@ jobs:
             "cmake;3.22.1"
 
       - name: Build native debug APK
-        working-directory: apps/android-kotlin
+        working-directory: GameVerse-Android/apps/android-kotlin
         run: gradle :app:assembleDebug --stacktrace
 
       - name: Stage APK
         run: |
-          APK=$(find apps/android-kotlin/app/build/outputs/apk/debug -name '*.apk' | head -1)
+          APK=$(find GameVerse-Android/apps/android-kotlin/app/build/outputs/apk/debug -name '*.apk' | head -1)
           echo "APK: $APK"
           unzip -l "$APK" | grep 'lib/x86_64/libgv_runtime.so'
           cp "$APK" GameVerse-native-debug.apk
@@ -67,6 +74,19 @@ jobs:
             | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+
+      - name: Ensure login test account exists
+        if: inputs.test_mode == 'login'
+        env:
+          GV_TEST_EMAIL: ${{ secrets.GV_TEST_EMAIL }}
+          GV_TEST_PASSWORD: ${{ secrets.GV_TEST_PASSWORD }}
+        run: |
+          username="${GV_TEST_EMAIL%%@*}"
+          payload=$(jq -n --arg email "$GV_TEST_EMAIL" --arg username "$username" --arg password "$GV_TEST_PASSWORD" '{email:$email,username:$username,password:$password}')
+          status=$(curl -sS -o /tmp/register.json -w '%{http_code}' -X POST https://gameverse-api.vid0.workers.dev/api/auth/register -H 'Content-Type: application/json' -d "$payload")
+          echo "Register status: $status"
+          jq -r '.error // .message // "ok"' /tmp/register.json || true
+          case "$status" in 2*|400|409) ;; *) echo "Unexpected register status"; exit 1;; esac
 
       - name: Run emulator test (API 33, x86_64)
         uses: reactivecircus/android-emulator-runner@v2
